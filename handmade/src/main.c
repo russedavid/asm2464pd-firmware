@@ -7,6 +7,7 @@
 #include "registers.h"
 #include "usb.h"
 #include "gpio.h"
+#include "protocol.h"
 
 __sfr __at(0x93) DPX;   /* DPTR bank select — DPX=1 accesses internal PHY regs */
 __sfr __at(0xA8) IE;
@@ -64,6 +65,23 @@ static void hw_status_read(__xdata hw_status_t *s) {
   s->bob_flt = gpio_read(GPIO_BOB_FLT_N) ? false : true;
 }
 
+static void desc_put_u32(uint8_t offset, uint32_t value) {
+  DESC_BUF[offset + 0] = (uint8_t)(value >> 0);
+  DESC_BUF[offset + 1] = (uint8_t)(value >> 8);
+  DESC_BUF[offset + 2] = (uint8_t)(value >> 16);
+  DESC_BUF[offset + 3] = (uint8_t)(value >> 24);
+}
+
+static void firmware_info_write(void) {
+  DESC_BUF[0] = 'T'; DESC_BUF[1] = 'G'; DESC_BUF[2] = '2'; DESC_BUF[3] = '4';
+  DESC_BUF[4] = FW_PROTOCOL_MAJOR;
+  DESC_BUF[5] = FW_PROTOCOL_MINOR;
+  DESC_BUF[6] = FW_INFO_SIZE;
+  DESC_BUF[7] = 0;
+  desc_put_u32(8, FW_CAPABILITIES);
+  desc_put_u32(12, FW_REVISION);
+}
+
 static void pcie_power_off(void) {
   /* Hold the downstream device in reset before removing its rails. */
   REG_PCIE_PERST_CTRL = PCIE_PERST_ASSERT;
@@ -72,6 +90,79 @@ static void pcie_power_off(void) {
   REG_PCIE_LANE_CTRL_C659 &= (uint8_t)~0x01;
   REG_HDDPC_CTRL &= (uint8_t)~0x20;
   led_set_rgb(false, false, true);  // blue = PCIe powered down
+}
+
+static void pcie_dma_apertures_configure(void) {
+  /* The controller defaults end these windows at 0x02 and 0x22. GSP's
+   * direct queue aliases require the stock full-bringup limits 0x08/0x28. */
+  REG_PCIE_DMA_SIZE_A = 0x08;
+  REG_PCIE_DMA_SIZE_B = 0x00;
+  REG_PCIE_DMA_SIZE_C = 0x08;
+  REG_PCIE_DMA_SIZE_D = 0x08;
+  REG_PCIE_DMA_BUF_A = 0x08;
+  REG_PCIE_DMA_BUF_B = 0x20;
+  REG_PCIE_DMA_BUF_C = 0x08;
+  REG_PCIE_DMA_BUF_D = 0x28;
+  REG_PCIE_DMA_CFG_50 = 0x00;
+  REG_PCIE_DMA_CFG_51 = 0x00;
+}
+
+static void pcie_post_train_configure(void) {
+  uint8_t attempts;
+
+  REG_PCIE_LANE_CTRL_C659 |= 0x01;
+  pcie_dma_apertures_configure();
+
+  /* Keep the internal NVMe datapath enabled: the controller reuses it for
+   * host-to-PCIe forwarding even when the downstream device is a GPU. */
+  REG_NVME_QUEUE_CFG |= 0x20;
+  REG_NVME_CMD_STATUS_50 |= 0x04;
+  REG_NVME_LINK_CTRL &= (uint8_t)~0x01;
+  REG_NVME_PARAM_C4EB |= 0x01;
+  REG_NVME_DMA_CTRL_ED |= 0x01;
+  REG_CPU_MODE_NEXT &= (uint8_t)~0x40;
+
+  /* Bridge config shadow for the two internal tunnel ports. */
+  REG_CPU_MODE_NEXT &= (uint8_t)~0x10;
+  REG_TUNNEL_CFG_A_LO = 0x1B; REG_TUNNEL_CFG_A_HI = 0x21;
+  REG_TUNNEL_CREDITS = 0x24; REG_TUNNEL_CFG_MODE = 0x63;
+  REG_TUNNEL_CAP_0 = 0x06; REG_TUNNEL_CAP_1 = 0x04; REG_TUNNEL_CAP_2 = 0x00;
+  REG_TUNNEL_PATH_CREDITS = 0x24; REG_TUNNEL_PATH_MODE = 0x63;
+  REG_TUNNEL_LINK_CFG_LO = 0x1B; REG_TUNNEL_LINK_CFG_HI = 0x21;
+  REG_TUNNEL_DATA_LO = 0x1B; REG_TUNNEL_DATA_HI = 0x21;
+  REG_TUNNEL_STATUS_0 = 0x24; REG_TUNNEL_STATUS_1 = 0x63;
+  REG_TUNNEL_CAP2_0 = 0x06; REG_TUNNEL_CAP2_1 = 0x04; REG_TUNNEL_CAP2_2 = 0x00;
+  REG_TUNNEL_PATH2_CRED = 0x24; REG_TUNNEL_PATH2_MODE = 0x63;
+  REG_TUNNEL_AUX_CFG_LO = 0x1B; REG_TUNNEL_AUX_CFG_HI = 0x21;
+
+  REG_PCIE_TUNNEL_CTRL |= 0x01;
+  REG_TUNNEL_ADAPTER_MODE |= 0x01;
+  REG_TUNNEL_ADAPTER_MODE = (uint8_t)((REG_TUNNEL_ADAPTER_MODE & 0x0F) | 0xF0);
+  REG_PCIE_TUNNEL_CTRL &= (uint8_t)~0x01;
+  REG_PCIE_PERST_CTRL |= 0x01;
+  REG_TUNNEL_LINK_STATE &= (uint8_t)~0x01;
+  REG_PCIE_TUNNEL_CFG = (uint8_t)((REG_PCIE_TUNNEL_CFG & 0xEF) | 0x10);
+  REG_CPU_MODE_NEXT &= (uint8_t)~0x10;
+  REG_PCIE_PERST_CTRL |= 0x01;
+
+  bank1_write(0x4084, 0x22);
+  bank1_write(0x5084, 0x22);
+  bank1_write(0x6043, 0x70);
+  bank1_or_bits(0x6025, 0x80);
+  REG_PCIE_LINK_CTRL_B481 = (uint8_t)((REG_PCIE_LINK_CTRL_B481 & 0xFC) | 0x03);
+
+  /* Commit forwarding after all bridge and aperture state is visible. */
+  REG_PCIE_LTSSM_B455 = 0x02;
+  REG_PCIE_LTSSM_B455 = 0x04;
+  REG_PCIE_CTRL_B2D5 = 0x01;
+  REG_PCIE_STATUS = PCIE_STATUS_RESET;
+  for (attempts = 0; attempts < 200; attempts++) {
+    if (REG_PCIE_LTSSM_B455 & 0x02) {
+      REG_PCIE_LTSSM_B455 = 0x02;
+      break;
+    }
+    sleep(5);
+  }
 }
 
 static void pcie_power_on(void) {
@@ -127,6 +218,7 @@ static void pcie_power_on(void) {
   }
   if (stable_samples < 3) uart_puts("[PCIe timeout]\n");
 
+  pcie_post_train_configure();
   // green = PCIe link up, red = link down
   bool link_up = (stable_samples >= 3);
   led_set_rgb(!link_up, link_up, false);
@@ -222,6 +314,10 @@ static void handle_usb_control(void) {
       /* 0xC0 IN: hw_status_t */
       hw_status_read((__xdata hw_status_t *)DESC_BUF);
       usb_send_data(sizeof(hw_status_t));
+    } else if (bmReq == (USB_SETUP_DIR_DEV_TO_HOST | USB_SETUP_TYPE_VENDOR) && bReq == FW_INFO_REQUEST) {
+      /* 0xF4 IN: stable firmware protocol and capability record. */
+      firmware_info_write();
+      usb_send_data(wLen < FW_INFO_SIZE ? wLen : FW_INFO_SIZE);
     } else if (bmReq == (USB_SETUP_DIR_DEV_TO_HOST | USB_SETUP_TYPE_VENDOR) && bReq == 0xE4) {
       /* Vendor read XDATA via control.  wValue=addr, wLength=size.
        * wIndex high byte selects bank (0=normal, 1=PHY/switch via DPX). */
@@ -512,6 +608,10 @@ void main(void) {
   // Bring USB up. force_usb2=0: try SS first, fall back via LINK_EVENT.
   usb_init_controller(0);
 
+  /* usb_init_controller restores several bridge defaults, so commit the
+   * complete post-training state only after USB is initialized. */
+  pcie_post_train_configure();
+
   // enable interrupts
   IE = IE_EA | IE_EX0 | IE_EX1 | IE_ET0;
 
@@ -522,4 +622,3 @@ void main(void) {
     // DO NOT PUT ANYTHING HERE, EVERYTHING SHOULD BE HANDLED IN INTERRUPTS
   }
 }
-
