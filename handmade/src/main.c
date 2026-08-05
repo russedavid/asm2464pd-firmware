@@ -40,6 +40,7 @@ static void sleep(uint16_t milliseconds) {
 }
 
 static uint8_t is_usb2;
+static uint8_t __xdata f2_out_pending;
 
 /* Streaming PCIe state — configured via 0xF0 control message */
 static uint32_t dma_dwords;    /* total dwords remaining for streaming transfer */
@@ -247,6 +248,7 @@ static void handle_usb_control(void) {
     bmReq = REG_USB_SETUP_BMREQ; bReq = REG_USB_SETUP_BREQ;
     wValL = REG_USB_SETUP_WVAL_L; wValH = REG_USB_SETUP_WVAL_H;
     wLen = ((uint16_t)REG_USB_SETUP_WLEN_H << 8) | REG_USB_SETUP_WLEN_L;
+    f2_out_pending = 0;
 
     if (!(bmReq & USB_SETUP_TYPE_VENDOR)) {
       uart_puts("[C ");
@@ -354,6 +356,11 @@ static void handle_usb_control(void) {
       uint8_t slot_sel = REG_USB_SETUP_WIDX_L;
       uint8_t num_slots = REG_USB_SETUP_WIDX_H;
       if (num_slots == 0) num_slots = 1;
+      /* Republish the SRAM producer using the stock firmware's C4xx transition. */
+      REG_NVME_STATUS |= NVME_STATUS_REARM;
+      REG_NVME_SLOT_START = (REG_NVME_SLOT_START & 0x7F) | NVME_SLOT_ENABLE;
+      REG_NVME_CMD_PARAM &= NVME_CMD_PARAM_TYPE;
+      REG_NVME_STATUS &= (uint8_t)~NVME_STATUS_REARM;
       /* DMA_INIT sequence for SRAM DMA */
       REG_NVME_DOORBELL       = 0x0;
       REG_NVME_SECTOR_SIZE_HI = 0x02;
@@ -364,6 +371,7 @@ static void handle_usb_control(void) {
       REG_NVME_SECTOR_COUNT_LO = (uint8_t)(sectors & 0xFF);
       REG_NVME_CTRL_STATUS = NVME_CTRL_DMA_START | (bulk_in ? 0 : NVME_CTRL_WRITE_DIR);
       REG_NVME_CMD_PARAM   = slot_sel;
+      f2_out_pending = !bulk_in;
       usb_send_zlp();
     } else if (bmReq == (USB_SETUP_DIR_HOST_TO_DEV | USB_SETUP_TYPE_VENDOR) && bReq == 0xF3) {
       /* 0xF3: PCIe power control.
@@ -421,7 +429,13 @@ static void handle_usb_control(void) {
     REG_USB_CTRL_PHASE = USB_CTRL_PHASE_STAT_OUT;
   } else if (phase & USB_CTRL_PHASE_DATA_IN || phase & USB_CTRL_PHASE_STAT_IN) {
     // USB_CTRL_PHASE_DATA_IN on USB 2.0, USB_CTRL_PHASE_STAT_IN on USB 3.0
-    if (phase & USB_CTRL_PHASE_STAT_IN) REG_USB_DMA_TRIGGER = USB_DMA_STATUS_COMPLETE;
+    if (phase & USB_CTRL_PHASE_STAT_IN) {
+      REG_USB_DMA_TRIGGER = USB_DMA_STATUS_COMPLETE;
+      if (f2_out_pending) {
+        REG_NVME_SLOT_START &= (uint8_t)~NVME_SLOT_ENABLE;
+        f2_out_pending = 0;
+      }
+    }
     if (REG_USB_SETUP_BMREQ == (USB_SETUP_DIR_HOST_TO_DEV | USB_SETUP_TYPE_VENDOR) &&
         REG_USB_SETUP_BREQ == 0xF0) {
       /* 0xF0 DATA_OUT: 12 bytes at DESC_BUF (0x9E00).

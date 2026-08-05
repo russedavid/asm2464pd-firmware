@@ -21,7 +21,7 @@ BRIDGE_CONFIG = {
     0xB425: 0x06, 0xB426: 0x04, 0xB427: 0x00, 0xB428: 0x24,
     0xB429: 0x63, 0xB42A: 0x1B, 0xB42B: 0x21,
 }
-BANK1_ROUTING = {0x4084: 0x22, 0x5084: 0x22, 0x6043: 0x70, 0x6025: 0x80}
+BANK1_ROUTING = {0x4084: 0x22, 0x5084: 0x22, 0x6043: 0x70}
 
 
 @pytest.fixture
@@ -58,8 +58,8 @@ def emulate_forwarding_commit(emu):
     emu.hw.write_callbacks[0xB455] = write_b455
 
 
-def queue_handmade_control(emu, request_type, request, value=0, length=0):
-    emu.hw.usb_controller.inject_control_transfer(request_type, request, value, 0, length)
+def queue_handmade_control(emu, request_type, request, value=0, index=0, length=0):
+    emu.hw.usb_controller.inject_control_transfer(request_type, request, value, index, length)
     # The generic injector models the stock handler. Handmade firmware dispatches EP0 on 9101.1.
     emu.hw.regs[0x9101] = 0x02
     emu.hw.regs[0xC802] = 0x01
@@ -76,7 +76,7 @@ def test_firmware_info_record(handmade_emulator, requested, expected):
     run_control(emu)
 
     record = bytes(emu.hw.regs.get(0x9E00 + i, 0) for i in range(16))
-    assert struct.unpack("<4sBBHII", record) == (b"TG24", 1, 0, 16, 0x7F, 3)
+    assert struct.unpack("<4sBBHII", record) == (b"TG24", 1, 0, 16, 0x7F, 4)
     assert (emu.hw.regs.get(0x9003), emu.hw.regs.get(0x9004)) == (0, expected)
 
 
@@ -85,6 +85,8 @@ def test_cold_boot_commits_gpu_post_train_state(handmade_usb3_emulator):
     assert {addr: emu.hw.regs.get(addr, 0) for addr in DMA_APERTURES} == DMA_APERTURES
     assert {addr: emu.hw.regs.get(addr, 0) for addr in BRIDGE_CONFIG} == BRIDGE_CONFIG
     assert {addr: emu.memory.xdata[addr] for addr in BANK1_ROUTING} == BANK1_ROUTING
+    assert emu.memory.xdata[0x6025] & 0x80
+    assert emu.hw.regs[0xB431] == 0x0C
     assert emu.hw.regs[0xB481] & 0x03 == 0x03
     assert emu.hw.regs[0xB2D5] == 0x01
     assert emu.hw.regs[0xC428] & 0x20
@@ -93,9 +95,9 @@ def test_cold_boot_commits_gpu_post_train_state(handmade_usb3_emulator):
     assert emu.hw.regs[0xC4ED] & 0x01
 
 
-def record_control_writes(emu):
+def record_control_writes(emu, addresses=CONTROL_REGS):
     events = []
-    for addr in CONTROL_REGS:
+    for addr in addresses:
         original = emu.hw.write_callbacks.get(addr)
         def record(hw, written_addr, value, original=original):
             events.append((written_addr, value))
@@ -103,6 +105,70 @@ def record_control_writes(emu):
             else: hw.regs[written_addr] = value
         emu.hw.write_callbacks[addr] = record
     return events
+
+
+def run_status_in(emu):
+    emu.hw.regs.update({0x9101: 0x02, 0xC802: 0x01, 0x9091: 0x10})
+    emu.hw._pending_usb_interrupt = True
+    run_control(emu)
+
+
+def test_f2_setup_republishes_sram_producer(handmade_emulator):
+    emu = handmade_emulator
+    emu.hw.regs.update({0xC401: 0xA0, 0xC414: 0x85, 0xC429: 0xE7})
+    events = record_control_writes(emu, (0xC401, 0xC414, 0xC429))
+    queue_handmade_control(emu, 0x40, 0xF2, value=1, index=0x0203)
+    run_control(emu)
+
+    assert events == [
+        (0xC401, 0xA2), (0xC414, 0x85), (0xC429, 0xE0), (0xC401, 0xA0),
+        (0xC414, 0x83), (0xC429, 0x03),
+    ]
+
+
+def test_consecutive_f2_writes_each_republish_and_release_producer(handmade_emulator):
+    emu = handmade_emulator
+    emu.hw.regs.update({0xC401: 0xA0, 0xC414: 0x05, 0xC429: 0xE7})
+    events = record_control_writes(emu, (0xC401, 0xC414, 0xC429))
+
+    for slot in (3, 7):
+        queue_handmade_control(emu, 0x40, 0xF2, value=1, index=0x0100 | slot)
+        run_control(emu)
+        run_status_in(emu)
+
+    assert events == [
+        (0xC401, 0xA2), (0xC414, 0x85), (0xC429, 0xE0), (0xC401, 0xA0),
+        (0xC414, 0x83), (0xC429, 0x03), (0xC414, 0x03),
+        (0xC401, 0xA2), (0xC414, 0x83), (0xC429, 0x00), (0xC401, 0xA0),
+        (0xC414, 0x87), (0xC429, 0x07), (0xC414, 0x07),
+    ]
+
+
+@pytest.mark.parametrize("direction,expected", [(0x0000, 0x03), (0x8000, 0x83)])
+def test_f2_status_releases_only_bulk_out_producer(handmade_emulator, direction, expected):
+    emu = handmade_emulator
+    events = record_control_writes(emu, (0xC414,))
+    queue_handmade_control(emu, 0x40, 0xF2, value=direction | 1, index=0x0203)
+    run_control(emu)
+    mark = len(events)
+
+    run_status_in(emu)
+
+    assert emu.hw.regs[0xC414] == expected
+    assert events[mark:] == ([(0xC414, 0x03)] if direction == 0 else [])
+
+
+def test_new_setup_cancels_pending_f2_release(handmade_emulator):
+    emu = handmade_emulator
+    emu.hw.regs[0xC414] = 0x85
+    queue_handmade_control(emu, 0x40, 0xF2, value=1, index=0x0203)
+    run_control(emu)
+
+    queue_handmade_control(emu, 0xC0, 0xF4, length=16)
+    run_control(emu)
+    run_status_in(emu)
+
+    assert emu.hw.regs[0xC414] == 0x83
 
 
 def test_f3_power_on_commits_lane_control_after_training(handmade_emulator):
@@ -113,10 +179,14 @@ def test_f3_power_on_commits_lane_control_after_training(handmade_emulator):
     events = record_control_writes(emu)
     run_control(emu)
 
-    assert events[:5] == [(0xB480, 0x01), (0xC656, 0x20), (0xE764, 0x1C), (0xB480, 0x00), (0xC659, 0x01)]
-    assert events[5:15] == list(DMA_APERTURES.items())
+    assert events[:6] == [
+        (0xB480, 0x01), (0xC656, 0x20), (0xE764, 0x1C),
+        (0xC659, 0x01), (0xB480, 0x00), (0xC659, 0x01),
+    ]
+    assert events[6:16] == list(DMA_APERTURES.items())
     assert [value for addr, value in events if addr == 0xB455] == [0x02, 0x04, 0x02]
     assert {addr: emu.hw.regs.get(addr, 0) for addr in DMA_APERTURES} == DMA_APERTURES
+    assert emu.hw.regs[0xB431] == 0x0C
 
 
 def test_f3_power_on_repairs_reduced_dma_apertures(handmade_emulator):

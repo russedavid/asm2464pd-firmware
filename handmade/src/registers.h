@@ -867,6 +867,8 @@
 #define   BUF_CFG_9301_BIT7      0x80  // Bit 7: Buffer config flag
 #define   BUF_CFG_9301_MSC_INIT  0xC0  // MSC engine init value (stock 0xB1DB)
 #define REG_BUF_CFG_9302        XDATA_REG8(0x9302)
+#define   BUF_CFG_9302_LINK_EVENT2 0x04  // Bit 2: USB4 lane re-init event (W1C)
+#define   BUF_CFG_9302_LINK_EVENT5 0x20  // Bit 5: Link-state event (W1C)
 #define   BUF_CFG_9302_BIT7      0x80  // Bit 7: Buffer status flag
 #define   BUF_CFG_9302_MSC_INIT  0xBF  // MSC engine init value (stock 0xB1DF)
 #define REG_BUF_CFG_9303        XDATA_REG8(0x9303)  /* MSC init: 0x33 (retains) */
@@ -1311,6 +1313,7 @@
 #define REG_NVME_DMA_ADDR_HI    XDATA_REG8(0xC4EF)  // NVMe DMA address high
 #define REG_NVME_CTRL           XDATA_REG8(0xC400)   /* DMA arm bit 0 (write 1 to arm) */
 #define REG_NVME_STATUS         XDATA_REG8(0xC401)   /* DMA arm bit 1 (write 1 to arm) */
+#define   NVME_STATUS_REARM       0x02
 #define REG_NVME_DMA_ARM2       XDATA_REG8(0xC402)   /* DMA arm bit 2 (write 1 to arm) */
 #define REG_NVME_DMA_ARM3       XDATA_REG8(0xC404)   /* DMA arm bit 3 (write 1 to arm; stock writes 2) */
 #define REG_NVME_DMA_TRIGGER    XDATA_REG8(0xC406)   /* DMA trigger (write 1 to fire; not CPU-clearable) */
