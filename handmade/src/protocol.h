@@ -5,7 +5,7 @@
 #define FW_INFO_SIZE                       16
 #define FW_PROTOCOL_MAJOR                  1
 #define FW_PROTOCOL_MINOR                  0
-#define FW_REVISION                        3UL
+#define FW_REVISION                        4UL
 
 #define FW_CAP_XDATA                       (1UL << 0)
 #define FW_CAP_PCIE_TLP                    (1UL << 1)
